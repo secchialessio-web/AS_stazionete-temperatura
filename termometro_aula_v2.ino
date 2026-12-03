@@ -1,24 +1,21 @@
-// Termometro d'aula: ESP32 + DS18B20 + RTC DS3231
-// Librerie: OneWire, DallasTemperature, RTClib (Adafruit)
-// v2: sito scrollabile, sfondo animato, grafico smooth interattivo con storico (1 ora)
+// Termometro d'aula: ESP32 + DS18B20
+// Librerie: OneWire, DallasTemperature
+// v3: senza RTC, ora presa da NTP o dal browser, storico di 1 ora
 
 #include <WiFi.h>
 #include <WebServer.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
-#include <Wire.h>
-#include <RTClib.h>
-#include <esp_sntp.h>
 #include <sys/time.h>
 #include <time.h>
 
 // ---------- CONFIGURAZIONE ----------
 // Attiva UNA SOLA modalità:
-#define MODALITA_CLIENT
-//define MODALITA_ACCESS_POINT
+//#define MODALITA_CLIENT
+#define MODALITA_ACCESS_POINT
 
 const char* WIFI_SSID = "wifi";
-const char* WIFI_PASS = "AssoDiCuori!!";
+const char* WIFI_PASS = "INSERISCI_LA_TUA_PASSWORD";
 
 const char* AP_SSID = "CLASSROOM_CLIMATE";
 const char* AP_PASS = "12345678";
@@ -35,12 +32,11 @@ const char* TZ_ITALIA = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 OneWire oneWire(PIN_DS18B20);
 DallasTemperature sensors(&oneWire);
-RTC_DS3231 rtc;
 WebServer server(80);
 
 float temperatura = NAN;
-bool rtcPresente = false;
-volatile bool ntpSincronizzato = false;
+int erroriSensore = 0;
+const int MAX_ERRORI_SENSORE = 5;  // circa 2 s di letture errate di fila
 
 unsigned long tRichiesta = 0;
 const unsigned long INTERVALLO_LETTURA = 400;
@@ -182,7 +178,7 @@ h3{font-size:12px;letter-spacing:3px;color:#a5b4fc;text-transform:uppercase;marg
       <div class="scale"><span>10°</span><span>15°</span><span>20°</span><span>25°</span><span>30°</span><span>35°</span></div>
       <div class="comfort-text" id="comfortText">In attesa dei dati...</div>
     </div>
-  </div>Sensore192
+  </div>
 </section>
 
 <section id="info">
@@ -203,7 +199,7 @@ h3{font-size:12px;letter-spacing:3px;color:#a5b4fc;text-transform:uppercase;marg
       </div>
     </div>
   </div>
-  <div class="footer">ESP32 · DS18B20 · DS3231 · SMART CLASSROOM</div>
+  <div class="footer">ESP32 · DS18B20 · SMART CLASSROOM</div>
 </section>
 
 <script>
@@ -212,7 +208,7 @@ let data=[];            // {t: ms epoch, v: °C}
 let range=900000;
 let target=null, disp=null;
 let hue=190, hoverX=null, series=[], dirty=true, yLo=null, yHi=null;
-let busy=false, lastUp=0;
+let busy=false, ricarica=false, ultimoOra=0, ultimoOk=Date.now();
 
 /* ---------- sfondo: scroll + parallax ---------- */
 function onScroll(){
@@ -322,15 +318,24 @@ function draw(){
   ctx.save();
   ctx.beginPath();ctx.rect(padL,0,pw+padR,H);ctx.clip();
 
+  // divide la curva dove mancano dati (guasto o disconnessione)
+  const maxBuco=Math.max(15000,range/70*2.5),tratti=[[pts[0]]];
+  for(let i=1;i<pts.length;i++){
+    if(pts[i].t-pts[i-1].t>maxBuco)tratti.push([]);
+    tratti[tratti.length-1].push(pts[i]);
+  }
+
   // area
   const g=ctx.createLinearGradient(0,padT,0,padT+ph);
   g.addColorStop(0,'hsla('+hue+',90%,66%,.38)');g.addColorStop(1,'hsla('+hue+',90%,66%,0)');
-  ctx.beginPath();curve(pts);
-  ctx.lineTo(pts[pts.length-1].x,padT+ph);ctx.lineTo(pts[0].x,padT+ph);ctx.closePath();
-  ctx.fillStyle=g;ctx.fill();
+  for(const tr of tratti){
+    ctx.beginPath();curve(tr);
+    ctx.lineTo(tr[tr.length-1].x,padT+ph);ctx.lineTo(tr[0].x,padT+ph);ctx.closePath();
+    ctx.fillStyle=g;ctx.fill();
+  }
 
   // linea con bagliore
-  ctx.beginPath();curve(pts);
+  ctx.beginPath();for(const tr of tratti)curve(tr);
   const lg=ctx.createLinearGradient(padL,0,W-padR,0);
   lg.addColorStop(0,'#a78bfa');lg.addColorStop(1,acc);
   ctx.strokeStyle=lg;ctx.lineWidth=3.2;ctx.lineCap='round';ctx.lineJoin='round';
@@ -356,7 +361,9 @@ function draw(){
     let bx=best.x-w/2;bx=Math.max(padL,Math.min(W-padR-w,bx));
     let by=best.y-62;if(by<2)by=best.y+14;
     ctx.fillStyle='rgba(15,18,50,.92)';ctx.strokeStyle='rgba(255,255,255,.25)';ctx.lineWidth=1;
-    ctx.beginPath();ctx.roundRect(bx,by,w,46,12);ctx.fill();ctx.stroke();
+    ctx.beginPath();
+    if(ctx.roundRect)ctx.roundRect(bx,by,w,46,12);else ctx.rect(bx,by,w,46); // browser datati
+    ctx.fill();ctx.stroke();
     ctx.fillStyle='#fff';ctx.textAlign='center';ctx.fillText(txt,bx+w/2,by+20);
     ctx.font='11px Segoe UI,Arial';ctx.fillStyle='#a5b4fc';ctx.fillText(tm,bx+w/2,by+37);
   }
@@ -384,13 +391,13 @@ function comfort(t){
 }
 function updateStats(){
   const t0=Date.now()-range,pts=data.filter(p=>p.t>=t0);
-  if(!pts.length)return;
+  $('nsamples').textContent=data.length;
+  if(!pts.length){for(const id of ['sMin','sMax','sAvg','sTrend'])$(id).textContent='--';return}
   let mn=Infinity,mx=-Infinity,s=0;
   for(const p of pts){if(p.v<mn)mn=p.v;if(p.v>mx)mx=p.v;s+=p.v}
   $('sMin').textContent=mn.toFixed(1);$('sMax').textContent=mx.toFixed(1);$('sAvg').textContent=(s/pts.length).toFixed(1);
   const d=pts[pts.length-1].v-pts[0].v;
   $('sTrend').innerHTML=Math.abs(d)<.15?'→ <small>stabile</small>':(d>0?'↗ +':'↘ ')+d.toFixed(1)+'<small> °C</small>';
-  $('nsamples').textContent=data.length;
 }
 function fmtUp(ms){
   const s=Math.floor(ms/1000),h=Math.floor(s/3600),m=Math.floor(s%3600/60);
@@ -398,21 +405,42 @@ function fmtUp(ms){
 }
 
 /* ---------- dati dal dispositivo ---------- */
+// richiesta con scadenza: se resta appesa non blocca gli aggiornamenti
+async function chiedi(url){
+  const c=new AbortController(),timer=setTimeout(()=>c.abort(),7000);
+  try{
+    const r=await fetch(url,{signal:c.signal,cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP');
+    return await r.text();
+  }finally{clearTimeout(timer)}
+}
+function nessunDato(){
+  target=null;disp=null;
+  $('temp').textContent='--.-';
+  $('chartNow').textContent='';
+  $('comfortText').textContent='In attesa dei dati...';
+  $('badge').textContent='⚠️ Nessun dato';
+}
 async function caricaStorico(){
   try{
-    const r=await fetch('/history');if(!r.ok)return;
-    const d=await r.json(),base=Date.now();
-    data=d.p.map(a=>({t:base-(d.up-a[0]),v:a[1]}));
+    const d=JSON.parse(await chiedi('/history')),base=Date.now();
+    // >>>0 mantiene corretta la differenza anche quando millis() riparte da zero
+    data=d.p.map(a=>({t:base-((d.up-a[0])>>>0),v:a[1]}));
     dirty=true;updateStats();
-  }catch(e){}
+    return true;
+  }catch(e){return false}
 }
 
 async function aggiorna(){
   if(busy)return;busy=true;
   try{
-    const r=await fetch('/data');
-    if(!r.ok)throw new Error('HTTP');
-    const d=await r.json();
+    if(ricarica)ricarica=!(await caricaStorico());
+    const d=JSON.parse(await chiedi('/data'));
+    ultimoOk=Date.now();
+    if(d.data==='ora non impostata'&&Date.now()-ultimoOra>5000){
+      ultimoOra=Date.now();
+      await chiedi('/settime?t='+Math.floor(Date.now()/1000)).catch(()=>{});
+    }
     $('ora').textContent=d.ora;$('data').textContent=d.data;
     $('uptime').textContent=fmtUp(d.up);
     const ok=d.temp!==null&&Number.isFinite(d.temp);
@@ -422,7 +450,9 @@ async function aggiorna(){
     $('wifiDot').style.background=$('wifiDot').style.color='#4ade80';
     if(ok){
       target=d.temp;
-      data.push({t:Date.now(),v:d.temp});
+      // un campione ogni 5 s, come lo storico: la media resta equilibrata
+      const ultimo=data[data.length-1];
+      if(!ultimo||Date.now()-ultimo.t>=4900)data.push({t:Date.now(),v:d.temp});
       const lim=Date.now()-3600000;
       while(data.length&&data[0].t<lim)data.shift();
       dirty=true;updateStats();
@@ -435,18 +465,27 @@ async function aggiorna(){
       $('chartNow').textContent='Adesso: '+d.temp.toFixed(1)+' °C';
     }else{
       $('tempNote').textContent='Sensore non disponibile';
-      $('badge').textContent='⚠️ Nessun dato';
+      nessunDato();updateStats();
     }
-    if(lastUp<0){lastUp=0;caricaStorico()}
   }catch(e){
-    $('wifi').textContent='Non raggiungibile';
-    $('wifiDot').style.background=$('wifiDot').style.color='#f87171';
-    lastUp=-1;
+    // una richiesta persa può capitare: si avvisa solo dopo 12 s senza risposte
+    if(Date.now()-ultimoOk>12000){
+      $('wifi').textContent='Non raggiungibile';
+      $('wifiDot').style.background=$('wifiDot').style.color='#f87171';
+      $('sensor').textContent='Stato sconosciuto';
+      $('sensorDot').style.background=$('sensorDot').style.color='#f87171';
+      $('tempNote').textContent='Dispositivo non raggiungibile';
+      nessunDato();
+      ricarica=true;
+    }
   }
   busy=false;
 }
 
-caricaStorico().then(()=>{aggiorna();setInterval(aggiorna,1000)});
+// quando si torna sulla pagina (es. telefono sbloccato) ricarica lo storico
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)ricarica=true});
+
+caricaStorico().then(ok=>{ricarica=!ok;aggiorna();setInterval(aggiorna,1000)});
 </script>
 </body>
 </html>
@@ -456,8 +495,18 @@ bool oraValida() {
   return time(nullptr) > 1700000000;
 }
 
-void onNtpSync(struct timeval* tv) {
-  ntpSincronizzato = true;
+// In Access Point non c'è Internet: l'ora arriva dal telefono o PC collegato.
+void gestisciSetTime() {
+  uint32_t epoch = strtoul(server.arg("t").c_str(), nullptr, 10);
+  if (epoch < 1700000000UL) {
+    server.send(400, "text/plain", "ora non valida");
+    return;
+  }
+  if (!oraValida()) {
+    struct timeval tv = { (time_t)epoch, 0 };
+    settimeofday(&tv, nullptr);
+  }
+  server.send(200, "text/plain", "ok");
 }
 
 void gestisciHome() {
@@ -516,21 +565,6 @@ void setup() {
   sensors.setWaitForConversion(false);
   sensors.setResolution(11);
 
-  Wire.begin(21, 22);
-  rtcPresente = rtc.begin();
-
-  if (rtcPresente && !rtc.lostPower()) {
-    struct timeval tv = { (time_t)rtc.now().unixtime(), 0 };
-    settimeofday(&tv, nullptr);
-    Serial.println("Ora caricata dall'RTC");
-  } else {
-    Serial.println("RTC assente o senza batteria: attendo NTP");
-  }
-
-  // NTP funziona in modalità client solo se la rete offre Internet.
-  sntp_set_time_sync_notification_cb(onNtpSync);
-  configTzTime(TZ_ITALIA, "pool.ntp.org", "time.google.com");
-
 #if defined(MODALITA_CLIENT)
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -539,7 +573,7 @@ void setup() {
 #elif defined(MODALITA_ACCESS_POINT)
   WiFi.mode(WIFI_AP);
 
-  if (!WiFi.softAP(AP_SSID, AP_PASS)) {
+  if (!WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 10)) {  // fino a 10 dispositivi
     Serial.println("Errore nell'avvio dell'Access Point");
   } else {
     Serial.print("Rete Wi-Fi: ");
@@ -549,9 +583,14 @@ void setup() {
   }
 #endif
 
+  // Va chiamata dopo l'avvio del Wi-Fi. Imposta il fuso italiano;
+  // l'NTP funziona in modalità client solo se la rete offre Internet.
+  configTzTime(TZ_ITALIA, "pool.ntp.org", "time.google.com");
+
   server.on("/", gestisciHome);
   server.on("/data", gestisciDati);
   server.on("/history", gestisciStorico);
+  server.on("/settime", gestisciSetTime);
   server.begin();
 }
 
@@ -582,16 +621,6 @@ void loop() {
   digitalWrite(PIN_LED, LOW);
 #endif
 
-  // Aggiorna il DS3231 dopo una sincronizzazione NTP.
-  if (ntpSincronizzato) {
-    ntpSincronizzato = false;
-
-    if (rtcPresente) {
-      rtc.adjust(DateTime((uint32_t)time(nullptr)));
-      Serial.println("RTC aggiornato da NTP");
-    }
-  }
-
   // Lettura DS18B20 non bloccante circa ogni 400 ms.
   if (!inConversione && millis() - tRichiesta >= INTERVALLO_LETTURA) {
     sensors.requestTemperatures();
@@ -601,14 +630,19 @@ void loop() {
   else if (inConversione && millis() - tRichiesta >= 400) {
     float t = sensors.getTempCByIndex(0);
 
-    temperatura = (t == DEVICE_DISCONNECTED_C || t == 85.0f ||
-                   t < -55.0f || t > 125.0f) ? NAN : t;
+    bool valida = !(t == DEVICE_DISCONNECTED_C || t == 85.0f ||
+                    t < -55.0f || t > 125.0f);
 
     inConversione = false;
 
-    if (isnan(temperatura)) {
+    if (!valida) {
+      // Una lettura sbagliata isolata non cancella il valore sullo schermo.
+      if (erroriSensore < MAX_ERRORI_SENSORE) erroriSensore++;
+      if (erroriSensore >= MAX_ERRORI_SENSORE) temperatura = NAN;
       Serial.println("Sensore DS18B20 non disponibile o lettura non valida");
     } else {
+      erroriSensore = 0;
+      temperatura = t;
       Serial.printf("Temperatura: %.1f C\n", temperatura);
 
       // Salva un campione nello storico ogni 5 secondi.
